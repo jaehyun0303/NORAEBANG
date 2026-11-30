@@ -1,5 +1,6 @@
 import { SONGS, getSong, searchSongs } from './data/songs.js';
 import { createMic } from './mic.js';
+import { loadMedia, saveMedia, clearMedia, parseLyrics, toTimeline, toLRC } from './local-media.js';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -211,11 +212,11 @@ function renderSing(id) {
     </div>
 
     <div class="lyrics" id="lyrics" aria-live="polite"></div>
-    ${song.lyricsLicensed === false ? '<p class="notice">가사 라이선스 확보 전이라 소절 자리표시자로 표시됩니다</p>' : ''}
+    <p class="notice" id="media-notice">음원·가사 확인 중…</p>
 
     <div class="progress">
       <div class="bar"><div id="prog"></div></div>
-      <div class="times"><span id="cur">0:00</span><span>${fmt(song.durationSec)}</span></div>
+      <div class="times"><span id="cur">0:00</span><span id="dur">${fmt(song.durationSec)}</span></div>
     </div>
 
     <div class="controls">
@@ -234,7 +235,11 @@ function renderSing(id) {
     </div>
   </section>`;
 
-  startSession(song);
+  const token = (renderSing.token = {});
+  loadMedia(song.id).then((media) => {
+    if (renderSing.token !== token) return;
+    startSession(song, media);
+  });
 }
 
 // 목표 음정(시각화용 가이드). 실제 멜로디 데이터가 생기면 song.melody 로 교체.
@@ -243,16 +248,28 @@ function guideMidi(song, line, i) {
   return base + Math.round(Math.sin(i * 1.3) * 2);
 }
 
-function startSession(song) {
-  const ly = song.lyrics;
+function startSession(song, media = {}) {
+  const $ = (sel) => $app.querySelector(sel);
+  // 내 기기에 넣은 가사(LRC)가 있으면 그걸 쓰고, 없으면 자리표시자
+  const parsed = media.lyricsText ? parseLyrics(media.lyricsText) : null;
+  const userLyrics = parsed?.timed ? toTimeline(parsed.lines, song.durationSec) : null;
+  const ly = userLyrics || song.lyrics;
+  const audio = media.audio ? new Audio(URL.createObjectURL(media.audio)) : null;
+
   const s = {
     song, t: 0, playing: true, key: 0, last: performance.now(), raf: 0,
     samples: [], // { t, midi|null, target|null }
-    mic: null, history: [],
+    mic: null, history: [], audio, duration: song.durationSec,
   };
   session = s;
 
-  const $ = (sel) => $app.querySelector(sel);
+  const parts = [audio ? '내 음원' : '음원 없음(타이머 진행)', userLyrics ? '내 가사' : (parsed ? '가사 싱크 필요' : '자리표시자 가사')];
+  $('#media-notice').innerHTML = `${parts.join(' · ')} · <a href="#setup-${song.id}" style="color:var(--accent);text-decoration:underline">음원·가사 넣기</a>`;
+  if (audio) {
+    audio.onloadedmetadata = () => { s.duration = audio.duration; $('#dur').textContent = fmt(audio.duration); };
+    audio.onended = () => finish();
+    audio.play().catch(() => setPlaying(false));
+  }
   const $lyrics = $('#lyrics'), $prog = $('#prog'), $cur = $('#cur'), $score = $('#live-score');
   const $note = $('#note'), $status = $('#mic-status'), canvas = $('#pitch');
   const ctx = canvas.getContext('2d');
@@ -323,7 +340,8 @@ function startSession(song) {
   function tick(now) {
     const dt = (now - s.last) / 1000;
     s.last = now;
-    if (s.playing) s.t = Math.min(s.song.durationSec, s.t + dt);
+    if (s.audio) s.t = s.audio.currentTime;
+    else if (s.playing) s.t = Math.min(s.duration, s.t + dt);
 
     const activeIdx = drawLyrics(s.t);
     const target = activeIdx >= 0 ? guideMidi(s.song, ly[activeIdx], activeIdx) + s.key : null;
@@ -337,29 +355,34 @@ function startSession(song) {
     }
     $note.textContent = midi != null ? midiName(midi) : '—';
     $score.textContent = computeScore(s.samples).total.toFixed(1);
-    $prog.style.width = `${(s.t / s.song.durationSec) * 100}%`;
+    $prog.style.width = `${(s.t / s.duration) * 100}%`;
     $cur.textContent = fmt(s.t);
     drawPitch(target, midi);
 
-    if (s.t >= s.song.durationSec) return finish();
+    if (!s.audio && s.t >= s.duration) return finish();
     s.raf = requestAnimationFrame(tick);
   }
   s.raf = requestAnimationFrame((n) => { s.last = n; tick(n); });
 
   const $toggle = $('#toggle');
-  $toggle.onclick = () => {
-    s.playing = !s.playing;
-    $toggle.innerHTML = s.playing ? icon.pause : icon.play(28);
-    $toggle.setAttribute('aria-label', s.playing ? '일시정지' : '재생');
-    s.mic?.setRecording(s.playing);
-  };
+  function setPlaying(on) {
+    s.playing = on;
+    $toggle.innerHTML = on ? icon.pause : icon.play(28);
+    $toggle.setAttribute('aria-label', on ? '일시정지' : '재생');
+    s.mic?.setRecording(on);
+    if (s.audio) on ? s.audio.play().catch(() => setPlaying(false)) : s.audio.pause();
+  }
+  $toggle.onclick = () => setPlaying(!s.playing);
   const setKey = (d) => { s.key = Math.max(-6, Math.min(6, s.key + d)); $('#key-lbl').textContent = `키 ${s.key > 0 ? '+' : ''}${s.key}`; };
   $('#key-down').onclick = () => setKey(-1);
   $('#key-up').onclick = () => setKey(1);
   $('#end').onclick = finish;
 
   async function finish() {
+    if (s.done) return;
+    s.done = true;
     cancelAnimationFrame(s.raf);
+    s.audio?.pause();
     const sc = computeScore(s.samples);
     const audioUrl = s.mic ? await s.mic.stop() : null;
     session = null;
@@ -479,12 +502,159 @@ function renderResult() {
   }
 }
 
+// ---------------------------------------------------------------- 05 음원·가사 넣기 + 싱크
+let syncSession = null;
+
+async function renderSetup(id) {
+  const song = getSong(id) || SONGS[0];
+  let media = await loadMedia(song.id);
+  if (location.hash !== `#setup-${id}`) return;
+
+  $app.innerHTML = `<section class="screen" style="gap:18px;padding-bottom:28px">
+    <div class="topbar">
+      <a class="icon-btn" href="#sing-${song.id}" aria-label="뒤로">${icon.back}</a>
+      <div style="min-width:0"><div style="font-size:20px;font-weight:700">음원·가사 넣기</div>
+      <div class="muted" style="font-size:13px">${esc(song.title)} · ${esc(song.artist)}</div></div>
+    </div>
+    <p class="muted" style="margin:0;font-size:13px;line-height:1.6">넣은 파일은 이 기기 브라우저에만 저장돼요. 개인 테스트용으로만 쓰고 배포하지 마세요.</p>
+
+    <div class="card setup">
+      <div class="step"><b>1</b> 음원 파일</div>
+      <label class="btn-ghost file-btn" for="audio-file">${media.audio ? '다른 파일 선택' : 'MP3 / M4A 선택'}</label>
+      <input type="file" id="audio-file" accept="audio/*" class="sr-only">
+      <div class="muted" id="audio-name" style="font-size:13px">${media.audio ? `✓ ${esc(media.audioName || '저장된 음원')}` : '아직 없음'}</div>
+    </div>
+
+    <div class="card setup">
+      <div class="step"><b>2</b> 가사</div>
+      <div class="muted" style="font-size:13px;line-height:1.6">가사를 한 줄에 한 소절씩 붙여 넣거나 .lrc / .txt 파일을 불러오세요. 타임코드가 있는 LRC 는 바로 쓸 수 있어요.</div>
+      <label for="lyrics-text" class="sr-only">가사</label>
+      <textarea id="lyrics-text" rows="9" placeholder="여기에 가사 붙여넣기">${esc(media.lyricsText || '')}</textarea>
+      <div style="display:flex;gap:8px">
+        <label class="chip" for="lyrics-file" style="display:flex;align-items:center">파일 불러오기</label>
+        <input type="file" id="lyrics-file" accept=".lrc,.txt,text/plain" class="sr-only">
+        <button class="chip" id="copy-lrc">LRC 복사</button>
+      </div>
+      <div class="muted" id="lyrics-status" style="font-size:13px"></div>
+    </div>
+
+    <div class="card setup">
+      <div class="step"><b>3</b> 싱크 맞추기</div>
+      <div class="muted" style="font-size:13px;line-height:1.6">음악이 나오면 각 줄을 부르기 시작하는 순간에 버튼(또는 스페이스바)을 누르세요. 빈 줄 없이 소절만 넣는 걸 추천해요.</div>
+      <div id="sync-box"></div>
+      <button class="btn-ghost" id="sync-start" style="height:48px;border-radius:24px">싱크 시작</button>
+    </div>
+
+    <div class="btn-row" style="margin-top:0">
+      <button class="btn-ghost" id="clear">초기화</button>
+      <button class="btn-accent" id="save">저장하고 부르기</button>
+    </div>
+  </section>`;
+
+  const $ = (sel) => $app.querySelector(sel);
+  const $text = $('#lyrics-text');
+
+  const refreshStatus = () => {
+    const p = parseLyrics($text.value);
+    $('#lyrics-status').textContent = !p.lines.length ? '' :
+      p.timed ? `✓ 타임코드 있는 가사 ${p.lines.length}줄 — 바로 부를 수 있어요` : `${p.lines.length}줄 · 타임코드 없음 → 3번에서 싱크를 맞춰 주세요`;
+    $('#sync-start').disabled = !p.lines.length;
+  };
+  $text.oninput = refreshStatus;
+  refreshStatus();
+
+  $('#audio-file').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    media = await saveMedia(song.id, { audio: f, audioName: f.name }).catch(() => ({ ...media, audio: f, audioName: f.name }));
+    $('#audio-name').textContent = `✓ ${f.name}`;
+    toast('음원을 저장했어요');
+  };
+  $('#lyrics-file').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    $text.value = await f.text();
+    refreshStatus();
+  };
+  $('#copy-lrc').onclick = () => {
+    navigator.clipboard?.writeText($text.value).then(() => toast('복사했어요'), () => { $text.select(); toast('가사 칸을 길게 눌러 복사하세요'); });
+  };
+  $('#clear').onclick = async () => {
+    await clearMedia(song.id).catch(() => {});
+    toast('저장된 음원·가사를 지웠어요');
+    renderSetup(id);
+  };
+  $('#save').onclick = async () => {
+    try { await saveMedia(song.id, { lyricsText: $text.value }); } catch { toast('이 브라우저에선 저장할 수 없어요'); return; }
+    go(`sing-${song.id}`);
+  };
+
+  // ---- 탭 싱크
+  $('#sync-start').onclick = () => {
+    if (!media.audio) { toast('먼저 음원 파일을 넣어 주세요'); return; }
+    const lines = parseLyrics($text.value).lines.map((l) => l.text);
+    if (!lines.length) return;
+    if (syncSession) syncSession.stop();
+
+    const audio = new Audio(URL.createObjectURL(media.audio));
+    const stamps = [];
+    const box = $('#sync-box');
+    $('#sync-start').textContent = '처음부터 다시';
+
+    const draw = () => {
+      const i = stamps.length;
+      box.innerHTML = `
+        <div class="sync-view">
+          <div class="num muted" style="font-size:12px">${fmt(audio.currentTime)} · ${i} / ${lines.length}줄</div>
+          <div class="muted" style="font-size:14px">${esc(lines[i - 1] || '')}</div>
+          <div style="font-size:20px;font-weight:700">${i < lines.length ? esc(lines[i]) : '✓ 다 맞췄어요'}</div>
+          <div class="muted" style="font-size:14px">${esc(lines[i + 1] || '')}</div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn-ghost" id="sync-undo" style="flex:1;height:48px;border-radius:24px">↶ 한 줄 취소</button>
+          <button class="btn-accent" id="sync-tap" style="flex:2;height:48px;border-radius:24px" ${i >= lines.length ? 'disabled' : ''}>이 줄 시작!</button>
+        </div>`;
+      box.querySelector('#sync-tap').onclick = tap;
+      box.querySelector('#sync-undo').onclick = undo;
+    };
+    const finishSync = () => {
+      audio.pause();
+      $text.value = toLRC(lines.map((text, k) => ({ t: stamps[k], text })), { title: song.title, artist: song.artist });
+      refreshStatus();
+      saveMedia(song.id, { lyricsText: $text.value }).catch(() => {});
+      toast('싱크 완료! 저장했어요');
+    };
+    function tap() {
+      if (stamps.length >= lines.length) return;
+      stamps.push(Math.max(0, audio.currentTime - 0.15)); // 반응 지연 보정
+      draw();
+      if (stamps.length === lines.length) finishSync();
+    }
+    function undo() {
+      if (!stamps.length) return;
+      const t = stamps.pop();
+      audio.currentTime = Math.max(0, t - 3);
+      if (audio.paused) audio.play();
+      draw();
+    }
+    const onKey = (e) => { if (e.code === 'Space' && e.target.tagName !== 'TEXTAREA') { e.preventDefault(); tap(); } };
+    document.addEventListener('keydown', onKey);
+    const timer = setInterval(() => { const el = box.querySelector('.num'); if (el) el.textContent = `${fmt(audio.currentTime)} · ${stamps.length} / ${lines.length}줄`; }, 250);
+    syncSession = { stop() { audio.pause(); clearInterval(timer); document.removeEventListener('keydown', onKey); } };
+    audio.play().catch(() => toast('재생을 시작할 수 없어요'));
+    draw();
+  };
+}
+
 // ---------------------------------------------------------------- 라우터
 function route() {
-  if (session) { cancelAnimationFrame(session.raf); session.mic?.stop(); session = null; }
+  renderSing.token = null;
+  if (session) { cancelAnimationFrame(session.raf); session.mic?.stop(); session.audio?.pause(); session = null; }
+  if (syncSession) { syncSession.stop(); syncSession = null; }
   const h = decodeURIComponent(location.hash.replace(/^#/, ''));
   if (h === 'search') renderSearch();
   else if (h.startsWith('sing-')) renderSing(h.slice(5));
+  else if (h.startsWith('setup-')) renderSetup(h.slice(6));
   else if (h === 'result') renderResult();
   else renderHome();
 }
