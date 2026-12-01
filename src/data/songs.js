@@ -33,7 +33,7 @@ export const SONGS = [
     genre: '발라드',
     // TODO: 노래방 번호(TJ/금영)와 정확한 음원 길이는 제휴 데이터로 교체
     number: '—',
-    durationSec: 226,
+    durationSec: 211,
     art: ['#FFB8C6', '#8B7CFF'],
     featured: true,
     popular: 1,
